@@ -4,7 +4,8 @@
 """Helper utils for coordinated-workers."""
 
 import importlib
-from typing import FrozenSet, List, Type
+import re
+from typing import FrozenSet, List, Pattern, Type
 
 import ops
 
@@ -22,6 +23,11 @@ NON_RECONCILABLE_EVENTS: FrozenSet[Type[ops.EventBase]] = frozenset(
         ops.StopEvent,
     }
 )
+
+# Valid values for the `client_max_body_size` nginx directive: a size with an explicit
+# unit suffix (k/K/m/M/g/G) or "0" to disable the limit. Bare numbers are rejected on
+# purpose: nginx interprets them as bytes, which is never what the operator intended.
+VALID_CLIENT_MAX_BODY_SIZE_REGEX: Pattern[str] = re.compile(r"^(?:0|\d+[kKmMgG])$")
 
 
 def check_libs_installed(*path: str):
