@@ -5,7 +5,6 @@
 
 import json
 import logging
-import re
 import shutil
 import socket
 from dataclasses import dataclass
@@ -678,6 +677,34 @@ class Coordinator(ops.Object):
         except pydantic.ValidationError:
             raise S3NotFoundError("s3 integration inactive or interface corrupt")
 
+    @staticmethod
+    def _normalize_s3_endpoint(endpoint: str, *, insecure: bool) -> str:
+        """Strip scheme and default port (:80 for HTTP, :443 for HTTPS) from an S3 endpoint.
+
+        Go workloads using minio-go < v7.0.97 wrap IPv4 hosts in IPv6 brackets when
+        stripping default ports in GetBucketLocation, which Go 1.24.8+/1.25.2+ rejects
+        as an invalid IP-literal.
+        """
+        default_port = 80 if insecure else 443
+        parsed = urlparse(endpoint)
+        if parsed.scheme and parsed.netloc:
+            stripped = endpoint[len(parsed.scheme) + len("://") :]
+        else:
+            scheme = "http" if insecure else "https"
+            parsed = urlparse(f"{scheme}://{endpoint}")
+            stripped = endpoint
+
+        try:
+            port = parsed.port
+        except ValueError:
+            return stripped
+
+        if port == default_port and parsed.netloc.endswith(f":{port}"):
+            clean_netloc = parsed.netloc[: -len(f":{port}")]
+            return stripped.replace(parsed.netloc, clean_netloc, 1)
+
+        return stripped
+
     @property
     def _s3_config(self) -> Dict[str, Any]:
         """The s3 configuration from relation data.
@@ -689,13 +716,14 @@ class Coordinator(ops.Object):
         """
         s3_data = self.s3_connection_info
         s3_endpoint_scheme = urlparse(s3_data.endpoint).scheme
+        insecure = not (s3_data.tls_ca_chain or s3_endpoint_scheme == "https")
         s3_config = {
-            "endpoint": re.sub(rf"^{s3_endpoint_scheme}://", "", s3_data.endpoint),
+            "endpoint": self._normalize_s3_endpoint(s3_data.endpoint, insecure=insecure),
             "region": s3_data.region,
             "access_key_id": s3_data.access_key,
             "secret_access_key": s3_data.secret_key,
             "bucket_name": s3_data.bucket,
-            "insecure": not (s3_data.tls_ca_chain or s3_endpoint_scheme == "https"),
+            "insecure": insecure,
             # the tempo config wants a path to a file here. We pass the cert chain separately
             # over the cluster relation; the worker will be responsible for writing the file to disk
             "tls_ca_path": worker.S3_TLS_CA_CHAIN_FILE if s3_data.tls_ca_chain else None,

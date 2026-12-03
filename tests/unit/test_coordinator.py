@@ -380,6 +380,66 @@ def test_s3_integration(
         )
 
 
+@pytest.mark.parametrize(
+    "endpoint, tls_ca_chain, expected_endpoint",
+    (
+        ("http://192.0.2.1:80", None, "192.0.2.1"),
+        ("http://192.0.2.1:80/", None, "192.0.2.1/"),
+        ("https://192.0.2.1:443", None, "192.0.2.1"),
+        ("https://192.0.2.1:443", ["my ca chain"], "192.0.2.1"),
+        ("HTTPS://192.0.2.1:443", None, "192.0.2.1"),
+        ("http://example.com:80", None, "example.com"),
+        ("https://example.com:443", None, "example.com"),
+        ("http://192.0.2.1:8333", None, "192.0.2.1:8333"),
+        ("https://192.0.2.1:8443", None, "192.0.2.1:8443"),
+        ("http://192.0.2.1:443", None, "192.0.2.1:443"),
+        ("https://192.0.2.1:80", None, "192.0.2.1:80"),
+        ("http://192.0.2.1:80", ["my ca chain"], "192.0.2.1:80"),
+        ("192.0.2.1:80", None, "192.0.2.1"),
+        ("192.0.2.1:443", ["my ca chain"], "192.0.2.1"),
+        ("192.0.2.1:443", None, "192.0.2.1:443"),
+        ("http://[::1]:80", None, "[::1]"),
+        ("https://[2001:db8::1]:443", None, "[2001:db8::1]"),
+        ("http://[::1]:8080", None, "[::1]:8080"),
+        ("http://example.com:invalid", None, "example.com:invalid"),
+    ),
+)
+def test_s3_endpoint_default_port_stripping(
+    coordinator_state: testing.State,
+    coordinator_charm: ops.CharmBase,
+    endpoint: str,
+    tls_ca_chain: Any,
+    expected_endpoint: str,
+):
+    ctx = testing.Context(coordinator_charm, meta=coordinator_charm.META)
+    s3_relation = coordinator_state.get_relations("my-s3")[0]
+    relations_except_s3 = [
+        relation for relation in coordinator_state.relations if relation.endpoint != "my-s3"
+    ]
+    s3_app_data = {
+        k: json.dumps(v)
+        for k, v in {
+            **({"tls-ca-chain": tls_ca_chain} if tls_ca_chain else {}),
+            "endpoint": endpoint,
+            "access-key": "foo",
+            "secret-key": "bar",
+            "bucket": "bucky",
+        }.items()
+    }
+
+    with ctx(
+        ctx.on.update_status(),
+        state=dataclasses.replace(
+            coordinator_state,
+            leader=True,
+            relations=relations_except_s3
+            + [dataclasses.replace(s3_relation, remote_app_data=s3_app_data)],
+        ),
+    ) as mgr:
+        coordinator: Coordinator = mgr.charm.coordinator
+        assert coordinator._s3_config["endpoint"] == expected_endpoint
+
+
 def test_tracing_receivers_urls(
     coordinator_state: testing.State, coordinator_charm: ops.CharmBase
 ):
