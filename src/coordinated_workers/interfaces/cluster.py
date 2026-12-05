@@ -191,10 +191,11 @@ class ClusterProvider(Object):
         self._worker_ports = worker_ports
         self.juju_topology = cosl.JujuTopology.from_charm(self._charm)
 
-        # filter out common unhappy relation states
-        self._relations: List[ops.Relation] = [
-            rel for rel in self.model.relations[endpoint] if (rel.app and rel.data)
-        ]
+        # filter out common unhappy relation states; sort by id for a stable iteration order
+        self._relations: List[ops.Relation] = sorted(
+            (rel for rel in self.model.relations[endpoint] if (rel.app and rel.data)),
+            key=lambda rel: rel.id,
+        )
 
         # we coalesce all -cluster-relation-* events into a single cluster-changed API.
         # the coordinator uses a common exit hook reconciler, that's why.
@@ -295,11 +296,11 @@ class ClusterProvider(Object):
                 log.info(f"invalid databag contents for ClusterRequirerAppData: {e}")
                 continue
 
-            for worker_unit in relation.units:
+            for worker_unit in sorted(relation.units, key=lambda unit: unit.name):
                 try:
                     worker_data = ClusterRequirerUnitData.load(relation.data[worker_unit])
                     unit_address = worker_data.address
-                    for role in self._expand_roles(worker_app_data.role):
+                    for role in sorted(self._expand_roles(worker_app_data.role)):
                         data[role].add(unit_address)
                 except cosl.interfaces.utils.DataValidationError as e:
                     log.info(f"invalid databag contents for ClusterRequirerUnitData: {e}")
@@ -342,7 +343,7 @@ class ClusterProvider(Object):
             if not relation.app:
                 continue
 
-            for worker_unit in relation.units:
+            for worker_unit in sorted(relation.units, key=lambda unit: unit.name):
                 try:
                     worker_data = ClusterRequirerUnitData.load(relation.data[worker_unit])
                     unit_address = worker_data.address
@@ -363,7 +364,8 @@ class ClusterProvider(Object):
         """Get datasource address."""
         addresses_by_role = self.gather_addresses_by_role()
         if address_set := addresses_by_role.get(role, None):
-            return address_set.pop()
+            # pick the smallest address rather than an arbitrary one, so the result is stable
+            return min(address_set)
         return None
 
     def _remote_data_ready(self, relation: ops.Relation) -> bool:
