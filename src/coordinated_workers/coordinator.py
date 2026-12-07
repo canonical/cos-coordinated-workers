@@ -748,7 +748,8 @@ class Coordinator(ops.Object):
             return out
 
         peer_data_items: List[Tuple[ops.model.Unit, str]] = []
-        for unit in peer_relation.units:  # or self._units; they're equivalent
+        # or self._units; they're equivalent
+        for unit in sorted(peer_relation.units, key=lambda unit: unit.name):
             unit_data = peer_relation.data.get(unit)
             value: Optional[str] = unit_data.get(field) if unit_data is not None else None
             if value is not None:
@@ -760,10 +761,10 @@ class Coordinator(ops.Object):
 
     @property
     def _peer_hostnames(self) -> Dict[ops.model.Unit, str]:
-        """Return the mapping of peer units to their hostnames, including ours."""
+        """Return the mapping of peer units to their hostnames, including ours, sorted by name."""
         hostnames = self._get_peer_data("hostname")
         hostnames[self._charm.unit] = self.hostname
-        return hostnames
+        return dict(sorted(hostnames.items(), key=lambda item: item[0].name))
 
     @property
     def _workers_scrape_jobs(self) -> List[Dict[str, Any]]:

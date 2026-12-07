@@ -20,6 +20,7 @@ from coordinated_workers.coordinator import (
     TLSConfig,
 )
 from coordinated_workers.interfaces.cluster import (
+    ClusterProvider,
     ClusterRemovedEvent,
     ClusterRequirerAppData,
     ClusterRequirerUnitData,
@@ -28,6 +29,52 @@ from tests.unit.test_worker import MyCharm
 
 MOCK_CERTS_DATA = "<TLS_STUFF>"
 MOCK_TLS_CONFIG = TLSConfig(MOCK_CERTS_DATA, MOCK_CERTS_DATA, MOCK_CERTS_DATA)
+
+
+class _ReverseSortedSet(set):
+    """A set that iterates (and pops) in reverse-sorted order.
+
+    Used to simulate the arbitrary iteration order of sets across hook executions.
+    """
+
+    def __init__(self, iterable=(), key=None):
+        super().__init__(iterable)
+        self._key = key
+
+    def __iter__(self):
+        return iter(sorted(super().__iter__(), key=self._key, reverse=True))
+
+    def pop(self):
+        if not self:
+            raise KeyError("pop from an empty set")
+        item = next(iter(self))
+        self.remove(item)
+        return item
+
+
+@contextmanager
+def _reverse_sorted_relation_units():
+    """Make every ``ops.Relation.units`` iterate in reverse-sorted unit name order."""
+    original_init = ops.model.Relation.__init__
+
+    def _init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        self.units = _ReverseSortedSet(self.units, key=lambda unit: unit.name)
+
+    with patch.object(ops.model.Relation, "__init__", _init):
+        yield
+
+
+@contextmanager
+def _reverse_sorted_relations():
+    """Make every ``ops.Model.relations[endpoint]`` list relations in reverse relation id order."""
+    original_getitem = ops.model.RelationMapping.__getitem__
+
+    def _getitem(self, relation_name):
+        return sorted(original_getitem(self, relation_name), key=lambda rel: rel.id, reverse=True)
+
+    with patch.object(ops.model.RelationMapping, "__getitem__", _getitem):
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -770,6 +817,194 @@ def test_coordinator_scrape_jobs_generation_scaled(
     targets = [job["static_configs"][0]["targets"][0] for job in jobs]
     for target in targets:
         assert target.endswith(":9113")
+
+
+def test_worker_scrape_jobs_sorted_by_unit(
+    coordinator_charm: Type[ops.CharmBase],
+    coordinator_state: ops.testing.State,
+):
+    # Test that the worker scrape jobs are published in a stable order, regardless of the
+    # iteration order of cluster relations and relation.units (a set), so that the databag
+    # doesn't flap between hooks.
+    ctx = testing.Context(coordinator_charm, meta=coordinator_charm.META, app_name="coordinator")
+
+    # GIVEN cluster relations with explicit IDs (neither alphabetical nor fixture order)
+    non_cluster_relations = [r for r in coordinator_state.relations if r.endpoint != "my-cluster"]
+    cluster_by_app = {r.remote_app_name: r for r in coordinator_state.get_relations("my-cluster")}
+    base_id = max((r.id for r in non_cluster_relations), default=0) + 1
+    relations = [
+        *non_cluster_relations,
+        dataclasses.replace(cluster_by_app["worker1"], id=base_id),
+        dataclasses.replace(cluster_by_app["worker2"], id=base_id + 1),
+        dataclasses.replace(cluster_by_app["worker0"], id=base_id + 2),
+    ]
+    state = dataclasses.replace(coordinator_state, leader=True, relations=relations)
+
+    # AND cluster relations and relation units that are iterated in reverse-sorted order
+    with _reverse_sorted_relations(), _reverse_sorted_relation_units():
+        # WHEN any event occurs on the leader
+        state_out = ctx.run(ctx.on.update_status(), state)
+
+    # THEN the worker scrape jobs are ordered by cluster relation id, then by unit name
+    jobs = json.loads(state_out.get_relations("my-metrics")[0].local_app_data["scrape_jobs"])
+    worker_units = [
+        next(r["replacement"] for r in job["relabel_configs"] if r["target_label"] == "juju_unit")
+        for job in jobs
+        if job.get("relabel_configs")
+    ]
+    assert worker_units == ["writer/0", "writer/1", "backender/0", "reader/0"]
+
+
+def test_nginx_scrape_jobs_sorted_by_unit(
+    coordinator_charm: Type[ops.CharmBase],
+    coordinator_state: ops.testing.State,
+):
+    # Test that the coordinator (nginx) scrape jobs are sorted by unit name, regardless of the
+    # iteration order of the peer units and of which unit is publishing them.
+
+    # GIVEN coordinator/1 as the leader, with coordinator/0 and coordinator/2 as peers
+    ctx = testing.Context(
+        coordinator_charm, meta=coordinator_charm.META, app_name="coordinator", unit_id=1
+    )
+    peer_relation = coordinator_state.get_relations("peers")[0]
+    relations = [r for r in coordinator_state.relations if r is not peer_relation]
+    relations.append(
+        dataclasses.replace(
+            peer_relation,
+            peers_data={0: {"hostname": "peer0.com"}, 2: {"hostname": "peer2.com"}},
+        )
+    )
+    state = dataclasses.replace(coordinator_state, leader=True, relations=relations)
+
+    # AND peer units that are iterated in reverse-sorted order
+    with _reverse_sorted_relation_units():
+        # WHEN any event occurs
+        state_out = ctx.run(ctx.on.update_status(), state)
+
+    # THEN the coordinator scrape jobs are sorted by unit name
+    jobs = _check_coordinator_scrape_jobs(state_out, 3)
+    assert [job["static_configs"][0]["labels"]["juju_unit"] for job in jobs] == [
+        "coordinator/0",
+        "coordinator/1",
+        "coordinator/2",
+    ]
+
+
+def test_gather_addresses_by_role_sorted_keys(
+    coordinator_charm: Type[ops.CharmBase],
+    coordinator_state: ops.testing.State,
+):
+    # Test that gather_addresses_by_role produces deterministic role key ordering regardless of
+    # relation order, unit order, and expanded meta-role set order.
+    ctx = testing.Context(coordinator_charm, meta=coordinator_charm.META)
+    non_cluster_relations = [r for r in coordinator_state.relations if r.endpoint != "my-cluster"]
+    base_id = max((r.id for r in non_cluster_relations), default=0) + 1
+    # GIVEN the 'all' meta-role relation has a lower relation id than the 'write' relation
+    all_relation = testing.Relation(
+        "my-cluster",
+        id=base_id,
+        remote_app_name="monolith",
+        remote_app_data=ClusterRequirerAppData(role="all").dump(),
+        remote_units_data={
+            0: ClusterRequirerUnitData(
+                juju_topology={
+                    "model": "test-model",
+                    "application": "monolith",
+                    "unit": "monolith/0",
+                    "charm_name": "test-monolith",
+                },
+                address="monolith-0.addr",
+            ).dump()
+        },
+    )
+    write_relation = testing.Relation(
+        "my-cluster",
+        id=base_id + 1,
+        remote_app_name="writer",
+        remote_app_data=ClusterRequirerAppData(role="write").dump(),
+        remote_units_data={
+            0: ClusterRequirerUnitData(
+                juju_topology={
+                    "model": "test-model",
+                    "application": "writer",
+                    "unit": "writer/0",
+                    "charm_name": "test-writer",
+                },
+                address="writer-0.addr",
+            ).dump()
+        },
+    )
+    state = dataclasses.replace(
+        coordinator_state, relations=[*non_cluster_relations, all_relation, write_relation]
+    )
+
+    orig_expand_roles = ClusterProvider._expand_roles
+
+    def _reverse_expand_roles(self, role_string: str):
+        return _ReverseSortedSet(orig_expand_roles(self, role_string))
+
+    with (
+        _reverse_sorted_relations(),
+        _reverse_sorted_relation_units(),
+        patch.object(ClusterProvider, "_expand_roles", _reverse_expand_roles),
+    ):
+        with ctx(ctx.on.update_status(), state=state) as mgr:
+            addresses_by_role = mgr.charm.coordinator.cluster.gather_addresses_by_role()
+
+    # THEN the roles (dict keys) are in a deterministic order: by relation id, then by expanded
+    # role name, and each role maps to the addresses of all units serving it
+    assert list(addresses_by_role.keys()) == ["all", "backend", "read", "write"]
+    assert addresses_by_role["write"] == {"writer-0.addr", "monolith-0.addr"}
+    assert addresses_by_role["read"] == {"monolith-0.addr"}
+
+
+def test_get_address_from_role_is_deterministic(
+    coordinator_charm: Type[ops.CharmBase],
+    coordinator_state: ops.testing.State,
+):
+    # Test that get_address_from_role doesn't return an arbitrary element of the address set.
+    ctx = testing.Context(coordinator_charm, meta=coordinator_charm.META)
+
+    # GIVEN a write worker with several distinct unit addresses
+    relations = [
+        dataclasses.replace(
+            r,
+            remote_units_data={
+                unit_id: ClusterRequirerUnitData(
+                    juju_topology={
+                        "model": "test-model",
+                        "application": "writer",
+                        "unit": f"writer/{unit_id}",
+                        "charm_name": "test-writer",
+                    },
+                    address=f"writer-{unit_id}.addr",
+                ).dump()
+                for unit_id in (0, 1, 2)
+            },
+        )
+        if r.endpoint == "my-cluster" and r.remote_app_name == "worker1"
+        else r
+        for r in coordinator_state.relations
+    ]
+    state = dataclasses.replace(coordinator_state, relations=relations)
+
+    # AND the address sets returned by gather_addresses_by_role iterate/pop in reverse order
+    orig_gather = ClusterProvider.gather_addresses_by_role
+
+    def _reverse_address_sets(self):
+        return {role: _ReverseSortedSet(addrs) for role, addrs in orig_gather(self).items()}
+
+    with (
+        _reverse_sorted_relations(),
+        _reverse_sorted_relation_units(),
+        patch.object(ClusterProvider, "gather_addresses_by_role", _reverse_address_sets),
+    ):
+        with ctx(ctx.on.update_status(), state=state) as mgr:
+            # WHEN we ask for the address of that role
+            address = mgr.charm.coordinator.cluster.get_address_from_role("write")
+
+    # THEN we always get the same (smallest) address
+    assert address == "writer-0.addr"
 
 
 @pytest.mark.parametrize(
